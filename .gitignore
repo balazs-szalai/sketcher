@@ -5,6 +5,8 @@ build/
 dist/
 wheels/
 *.egg-info
+Claude\ outputs/
+.gitignore
 
 # Virtual environments
 .venv
