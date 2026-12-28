@@ -1,10 +1,16 @@
 import os
 import math
 import tempfile
+from copy import copy, deepcopy
 import matplotlib.pyplot as plt
 from PIL import Image
 
 from pyx import canvas, path, style, text, unit, color, trafo
+
+try:
+    from .latex_setup import require_latex, install_latex
+except ImportError:  # sketcher.py is run directly, not as part of the package
+    from latex_setup import require_latex, install_latex
 
 # ------------------------------------------------------------
 # Size Mapping for PyX Text Sizes (-4 to 5)
@@ -109,12 +115,21 @@ def make_symmetric_points(points, line_p1, line_p2, close=False, tol=1e-4):
 # ------------------------------------------------------------
 
 _GLOBAL_CANVAS = None
+_CANVAS_DPI = 150
 _REGISTERED_SHAPES = []
 
 
-def initiate_canvas(packages=None, preamble=None):
-    """Initializes global PyX canvas with LaTeX support."""
-    global _GLOBAL_CANVAS, _REGISTERED_SHAPES
+def initiate_canvas(packages=None, preamble=None, dpi=150):
+    """Initializes global PyX canvas with LaTeX support.
+
+    dpi: resolution (dots per inch) used by show(). PDF output is vector
+    graphics, so it is not affected.
+    """
+    global _GLOBAL_CANVAS, _CANVAS_DPI, _REGISTERED_SHAPES
+    if dpi <= 0:
+        raise ValueError("dpi must be positive")
+    install_latex()
+    _CANVAS_DPI = dpi
     _GLOBAL_CANVAS = canvas.canvas()
     unit.set(uscale=1.0, defaultunit="mm")
 
@@ -153,8 +168,13 @@ def write_pdf(filename="output"):
     c.writePDFfile(filename)
 
 
-def show(filename=None, c=None, dpi=150):
-    """Renders a PDF file to a Matplotlib window for inline inspection."""
+def show(filename=None, c=None, dpi=None):
+    """Renders a PDF file to a Matplotlib window for inline inspection.
+
+    dpi: overrides the resolution set in initiate_canvas() for this call.
+    """
+    if dpi is None:
+        dpi = _CANVAS_DPI
     target_canvas = c if c is not None else get_canvas()
 
     is_temp = False
@@ -208,13 +228,164 @@ def show(filename=None, c=None, dpi=150):
             pass
 
     if img is not None:
-        fig, ax = plt.subplots(figsize=(9, 6))
+        # Size the figure so each image pixel maps to one figure pixel;
+        # a fixed figure size would downsample high-dpi renders.
+        fig = plt.figure(figsize=(img.width / dpi, img.height / dpi), dpi=dpi)
+        ax = fig.add_axes([0, 0, 1, 1])
         ax.imshow(img)
         ax.axis("off")
-        plt.tight_layout()
         # plt.show()
     else:
         print("Install `pymupdf` (`pip install pymupdf`) for inline rendering.")
+
+def close(*args, **kwargs):
+    plt.close(*args, **kwargs)
+
+
+def zoom_inset(center, radius, position, zoom, line_width=0.35, line_color=color.rgb.black):
+    """Magnifies the circle at `center` and shows it at `position`.
+
+    Call it last: it shows what has been drawn so far. Lines and text inside the
+    circle are magnified too. Each call stores the picture again, so the PDF grows.
+    """
+    c = get_canvas()
+    picture = canvas.canvas()
+    picture.items = list(c.items)  # everything drawn up to now
+
+    (x0, y0), (x1, y1) = center, position
+    big = radius * zoom
+    ink = [style.linewidth(line_width), line_color]
+
+    # Mark the source and connect it to the inset with two tangent lines
+    c.stroke(path.circle(x0, y0, radius), ink)
+    distance = math.hypot(x1 - x0, y1 - y0)
+    if distance > abs(big - radius):
+        direction = math.atan2(y1 - y0, x1 - x0)
+        spread = math.acos((radius - big) / distance)
+        for a in (direction + spread, direction - spread):
+            ux, uy = math.cos(a), math.sin(a)
+            c.stroke(path.line(x0 + radius * ux, y0 + radius * uy,
+                               x1 + big * ux, y1 + big * uy), ink)
+
+    # Draw the picture again, enlarged and clipped to a circle
+    lens = path.circle(x1, y1, big)
+    inset = canvas.canvas([canvas.clip(lens)])
+    inset.fill(lens, [color.rgb.white])
+    inset.insert(picture, [trafo.translate(-x0, -y0).scaled(zoom).translated(x1, y1)])
+    c.insert(inset)
+    c.stroke(lens, ink)
+
+
+# ------------------------------------------------------------
+# Gradients
+# ------------------------------------------------------------
+
+def _rgb(c):
+    """Returns any PyX color as an (r, g, b) tuple."""
+    c = c.rgb()
+    return (c.r, c.g, c.b)
+
+
+def mix_colors(c0, c1, f):
+    """Blends two PyX colors: f = 0 gives c0, f = 1 gives c1."""
+    return color.rgb(*(a + f * (b - a) for a, b in zip(_rgb(c0), _rgb(c1))))
+
+
+class Gradient:
+    """Linear gradient, usable as the fill_color of PathShape and EllipticArc.
+
+    stops: colors spaced evenly, or (position, color) pairs with positions from 0 to 1.
+    angle: direction of the color change in degrees (0 = left to right, 90 = bottom to top).
+    steps: number of flat strips used to draw the gradient.
+
+    The gradient spans the shape it fills, and follows it when it is transformed.
+    """
+
+    def __init__(self, stops, angle=0.0, steps=128):
+        stops = list(stops)
+        if len(stops) < 2:
+            raise ValueError("a gradient needs at least two stops")
+        if not isinstance(stops[0], (tuple, list)):
+            stops = [(i / (len(stops) - 1), c) for i, c in enumerate(stops)]
+        self.stops = sorted(stops, key=lambda stop: stop[0])
+        self.angle = float(angle)
+        self.steps = max(2, int(steps))
+
+    @classmethod
+    def cylinder(cls, base_color, angle=0.0, highlight=0.42, shine=0.75, steps=128):
+        """Shades a flat shape like a polished cylinder.
+
+        highlight: position of the bright band, strictly between 0 and 1.
+        shine: brightness of the band (0 = matte, 1 = white).
+        """
+        if not 0 < highlight < 1:
+            raise ValueError("highlight must be between 0 and 1")
+        black, white = color.rgb.black, color.rgb.white
+        left, right = highlight, 1.0 - highlight
+        return cls(
+            [
+                (0.0, mix_colors(base_color, black, 0.58)),
+                (highlight - 0.29 * left, base_color),
+                (highlight, mix_colors(base_color, white, shine)),
+                (highlight + 0.28 * right, base_color),
+                (highlight + 0.86 * right, mix_colors(base_color, black, 0.62)),
+                (1.0, mix_colors(base_color, black, 0.45)),
+            ],
+            angle=angle,
+            steps=steps,
+        )
+
+    def color_at(self, t):
+        if t <= self.stops[0][0]:
+            return self.stops[0][1]
+        for (t0, c0), (t1, c1) in zip(self.stops, self.stops[1:]):
+            if t <= t1:
+                return mix_colors(c0, c1, (t - t0) / (t1 - t0))
+        return self.stops[-1][1]
+
+    def frame_for(self, points):
+        """Returns (start, end, side): the gradient runs from start to end,
+        and its color is constant along the direction start -> side."""
+        a = math.radians(self.angle)
+        ux, uy = math.cos(a), math.sin(a)
+        along = [x * ux + y * uy for x, y in points]
+        across = [y * ux - x * uy for x, y in points]
+        s0, s1, v = min(along), max(along), min(across)
+        start = (s0 * ux - v * uy, s0 * uy + v * ux)
+        end = (s1 * ux - v * uy, s1 * uy + v * ux)
+        return (start, end, (start[0] - uy, start[1] + ux))
+
+    def fill(self, c, p, points, frame):
+        """Fills the PyX path p (with outline points `points`) on canvas c."""
+        (x0, y0), (x1, y1), (x2, y2) = frame
+        ax, ay, bx, by = x1 - x0, y1 - y0, x2 - x0, y2 - y0
+        det = ax * by - ay * bx
+        if abs(det) < 1e-12:
+            c.fill(p, [self.color_at(0.5)])
+            return
+
+        # Extent of the shape across the gradient, with a small margin
+        across = [(ax * (y - y0) - ay * (x - x0)) / det for x, y in points]
+        margin = 0.01 * (max(across) - min(across)) + 1e-6
+        v0, v1 = min(across) - margin, max(across) + margin
+
+        def corner(t, v):
+            return (x0 + t * ax + v * bx, y0 + t * ay + v * by)
+
+        clipped = canvas.canvas([canvas.clip(p)])
+        for i in range(self.steps):
+            # Every strip reaches the far end and is painted over by the next
+            # one, so no hairline gaps show between them.
+            t = i / self.steps if i > 0 else -0.01
+            strip = path.path(
+                path.moveto(*corner(t, v0)),
+                path.lineto(*corner(1.01, v0)),
+                path.lineto(*corner(1.01, v1)),
+                path.lineto(*corner(t, v1)),
+                path.closepath(),
+            )
+            clipped.fill(strip, [self.color_at((i + 0.5) / self.steps)])
+        c.insert(clipped)
 
 
 # ------------------------------------------------------------
@@ -228,6 +399,27 @@ class BaseShape:
         self.line_color = line_color
         self.fill_color = fill_color
 
+    @property
+    def fill_color(self):
+        """A PyX color, a Gradient, or None."""
+        return self._fill_color
+
+    @fill_color.setter
+    def fill_color(self, value):
+        self._fill_color = value
+        self._gradient_frame = None  # set once the shape is transformed
+
+    def _get_gradient_frame(self):
+        if self._gradient_frame is None and isinstance(self._fill_color, Gradient) and self.points:
+            return self._fill_color.frame_for(self.points)
+        return self._gradient_frame
+
+    def _fill_path(self, c, p):
+        if isinstance(self.fill_color, Gradient):
+            self.fill_color.fill(c, p, self.points, self._get_gradient_frame())
+        elif self.fill_color is not None:
+            c.fill(p, [self.fill_color])
+
     def draw(self, c=None):
         target_canvas = c if c is not None else get_canvas()
         if c is None and self not in _REGISTERED_SHAPES:
@@ -238,6 +430,12 @@ class BaseShape:
         raise NotImplementedError
 
     def _transform(self, shift=(0, 0), scale=(1, 1), angle=0, pivot=(0, 0)):
+        frame = self._get_gradient_frame()
+        if frame is not None:
+            self._gradient_frame = tuple(
+                transform_point(pt, shift=shift, scale=scale, angle=angle, pivot=pivot)
+                for pt in frame
+            )
         self.points = [
             transform_point(pt, shift=shift, scale=scale, angle=angle, pivot=pivot)
             for pt in self.points
@@ -254,6 +452,9 @@ class BaseShape:
         return self._transform(scale=scale_factor, pivot=pivot)
 
     def reflect(self, line_p1, line_p2):
+        frame = self._get_gradient_frame()
+        if frame is not None:
+            self._gradient_frame = tuple(reflect_point(pt, line_p1, line_p2) for pt in frame)
         self.points = [reflect_point(pt, line_p1, line_p2) for pt in self.points]
         return self
 
@@ -263,6 +464,9 @@ class BaseShape:
         xs = [p[0] for p in self.points]
         ys = [p[1] for p in self.points]
         return (min(xs), min(ys), max(xs), max(ys))
+    
+    def copy(self):
+        return deepcopy(self)
 
 
 class PathShape(BaseShape):
@@ -286,8 +490,7 @@ class PathShape(BaseShape):
         if p is None:
             return
 
-        if self.fill_color is not None:
-            c.fill(p, [self.fill_color])
+        self._fill_path(c, p)
 
         if self.line_color is not None and self.line_width > 0:
             stroke_attrs = [style.linewidth(self.line_width), self.line_color, style.linecap.round]
@@ -375,8 +578,7 @@ class EllipticArc(BaseShape):
 
         p = path.path(*cmds)
 
-        if self.fill_color is not None:
-            c.fill(p, [self.fill_color])
+        self._fill_path(c, p)
 
         if self.line_color is not None and self.line_width > 0:
             stroke_attrs = [style.linewidth(self.line_width), self.line_color, style.linecap.round]
@@ -506,7 +708,7 @@ class Label(BaseShape):
 
 class Group(BaseShape):
     def __init__(self, *shapes, **kwargs):
-        super().__init__(points=[], **kwargs)
+        # super().__init__(points=[], **kwargs)
         self.shapes = list(shapes)
 
     def add(self, *shapes):
@@ -526,6 +728,37 @@ class Group(BaseShape):
         for shape in self.shapes:
             shape.reflect(line_p1, line_p2)
         return self
+
+    def get_bounding_box(self):
+        boxes = [box for box in (shape.get_bounding_box() for shape in self.shapes) if box]
+        if not boxes:
+            return None
+        x0, y0, x1, y1 = zip(*boxes)
+        return (min(x0), min(y0), max(x1), max(y1))
+    
+    @property
+    def line_color(self):
+        return [shape.line_color for shape in self.shapes]
+    @line_color.setter 
+    def line_color(self, color):
+        for shape in self.shapes:
+            shape.line_color = color
+    
+    @property
+    def fill_color(self):
+        return [shape.fill_color for shape in self.shapes]
+    @fill_color.setter 
+    def fill_color(self, color):
+        for shape in self.shapes:
+            shape.fill_color = color
+    
+    @property
+    def line_width(self):
+        return [shape.line_width for shape in self.shapes]
+    @line_width.setter 
+    def line_width(self, width):
+        for shape in self.shapes:
+            shape.line_width = width
 
 
 # ------------------------------------------------------------
@@ -768,6 +1001,16 @@ class Color:
     teal = color.rgb(0.1, 0.6, 0.55)
     pink = color.rgb(0.92, 0.4, 0.65)
     coral = color.rgb(0.95, 0.4, 0.35)
+
+    # Metals (use with Gradient.cylinder)
+    steel = color.rgb(0.70, 0.72, 0.76)
+    brass = color.rgb(0.80, 0.62, 0.25)
+    copper = color.rgb(0.80, 0.47, 0.32)
+    bronze = color.rgb(0.62, 0.42, 0.20)
+    gold = color.rgb(0.98, 0.76, 0.18)
+    silver = color.rgb(0.91, 0.90, 0.87)
+    aluminum = color.rgb(0.79, 0.82, 0.85)
+    titanium = color.rgb(0.56, 0.54, 0.52)
 
 # ------------------------------------------------------------
 # Visual Demo 1: Symmetry & Eraser
